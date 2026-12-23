@@ -286,3 +286,68 @@ func TestConsumerGOPAudioStartsAtReplayEnd(t *testing.T) {
 		s.Wait()
 	}
 }
+
+func TestConsumerOnVideoStart(t *testing.T) {
+	prev := core.GOPCache
+	core.GOPCache = true
+	defer func() { core.GOPCache = prev }()
+
+	idr := []byte{0x65, 0x88, 0x84, 0x00}
+	p := []byte{0x41, 0x9a, 0x00, 0x00}
+
+	for _, fast := range []bool{false, true} {
+		video := core.NewReceiver(nil, &core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: 96})
+		var ts uint32
+		input := func(payload []byte) {
+			ts += 3000
+			video.Input(&rtp.Packet{Header: rtp.Header{Marker: true, Timestamp: ts}, Payload: payload})
+		}
+		input(idr)
+		input(p)
+		input(p)
+
+		c := NewConsumer(nil)
+		c.FastStart = fast
+		type call struct {
+			first    time.Time
+			replayed int
+		}
+		calls := make(chan call, 4)
+		c.OnVideoStart = func(first time.Time, replayed int) {
+			calls <- call{first, replayed}
+		}
+		if err := c.AddTrack(c.Medias[0], nil, video); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case got := <-calls:
+			t.Fatalf("fast=%v: called before live video: %+v", fast, got)
+		default:
+		}
+
+		input(idr) // first live frame; a keyframe, so the cache-off arm starts too
+		input(p)
+		time.Sleep(20 * time.Millisecond)
+
+		want := 0
+		if fast {
+			want = 3
+		}
+		select {
+		case got := <-calls:
+			if got.replayed != want || got.first.IsZero() {
+				t.Fatalf("fast=%v: got %+v, want replayed=%d", fast, got, want)
+			}
+		default:
+			t.Fatalf("fast=%v: OnVideoStart not called", fast)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("fast=%v: OnVideoStart called %d more times", fast, len(calls))
+		}
+
+		c.Senders[0].Close()
+		c.Senders[0].Wait()
+		_ = c.Stop()
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -25,6 +26,14 @@ type Consumer struct {
 	fastStart  bool   // video started from the receiver's GOP cache
 	replayEnd  uint64 // video DTS where the replay ended, valid if replayDone
 	replayDone bool
+	firstVideo time.Time // when the first video frame was muxed
+	replayed   int       // cached frames muxed before the first live one
+	reported   bool
+
+	// OnVideoStart, if set, is called once, with c.mu locked, when the first
+	// live video frame is muxed: first is when the first video frame (cached
+	// or live) was muxed, replayed is how many cached frames came before.
+	OnVideoStart func(first time.Time, replayed int) `json:"-"`
 
 	// FastStart makes the first video track start from the receiver's GOP
 	// cache (core.GOPCache), for live players (MSE). Set it before AddTrack.
@@ -232,15 +241,12 @@ func (c *Consumer) AddTrack(media *core.Media, dst *core.Codec, track *core.Rece
 
 // addVideo makes the first video track start from the GOP cache (core.GOPCache).
 func (c *Consumer) addVideo(handler *core.Sender, trackID byte) {
-	if !c.FastStart {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.video != nil {
 		return
 	}
-	handler.ReplayGOP = true
+	handler.ReplayGOP = c.FastStart
 	c.video = handler
 	c.videoTrack = trackID
 }
@@ -251,12 +257,22 @@ func (c *Consumer) addVideo(handler *core.Sender, trackID byte) {
 // Call it with c.mu locked.
 func (c *Consumer) videoPayload(handler *core.Sender, trackID byte, packet *rtp.Packet) []byte {
 	if handler == c.video {
+		if c.firstVideo.IsZero() {
+			c.firstVideo = time.Now()
+		}
 		if handler.Replaying() {
 			c.fastStart = true
+			c.replayed++
 			return c.muxer.GetPayloadFast(trackID, packet)
 		}
 		if c.fastStart {
 			c.markReplayEnd()
+		}
+		if !c.reported {
+			c.reported = true
+			if c.OnVideoStart != nil {
+				c.OnVideoStart(c.firstVideo, c.replayed)
+			}
 		}
 	}
 	return c.muxer.GetPayload(trackID, packet)

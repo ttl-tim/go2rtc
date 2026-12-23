@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"errors"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/api/ws"
@@ -11,6 +12,7 @@ import (
 )
 
 func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
+	start := time.Now()
 	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
 	if stream == nil {
 		return errors.New(api.StreamNotFound)
@@ -26,6 +28,24 @@ func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
 	cons.FormatName = "mse/fmp4"
 	cons.FastStart = true // start from the cached GOP, if core.GOPCache is on
 	cons.WithRequest(tr.Request)
+	// One line per viewer, to time a player from the server's side.
+	cons.OnVideoStart = func(first time.Time, replayed int) {
+		var codec string
+		for _, s := range cons.Senders {
+			if s.Codec.IsVideo() {
+				codec = s.Codec.Name
+				break
+			}
+		}
+		now := time.Now()
+		log.Info().Str("src", tr.Request.URL.Query().Get("src")).
+			Str("codec", codec).Bool("gop_cache", core.GOPCache).
+			Int("replayed", replayed).
+			Float64("first_video_ms", ms(first.Sub(start))).
+			Float64("live_ms", ms(now.Sub(start))).
+			Str("remote", cons.RemoteAddr).Str("ua", cons.UserAgent).
+			Msg("[mp4] mse video start")
+	}
 
 	if err := stream.AddConsumer(cons); err != nil {
 		log.Debug().Err(err).Msg("[mp4] add consumer")
@@ -72,4 +92,8 @@ func handlerWSMP4(tr *ws.Transport, msg *ws.Message) error {
 	})
 
 	return nil
+}
+
+func ms(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
 }
