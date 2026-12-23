@@ -98,6 +98,10 @@ type Conn struct {
 	deadlineMu sync.Mutex
 	writeLimit time.Time
 
+	// PongHandler, if set, is called by the reader with each pong's payload.
+	// Set it before reading.
+	PongHandler func(payload []byte)
+
 	// MaxMessageBytes sets the maximum complete message size. Zero uses the
 	// default limit of 16 MiB; a negative value disables the configurable limit.
 	// It must not be modified concurrently with reads.
@@ -402,6 +406,9 @@ func (c *Conn) handleControl(op byte, payload []byte) error {
 	case pingMessage:
 		return c.writeControl(pongMessage, payload)
 	case pongMessage:
+		if c.PongHandler != nil {
+			c.PongHandler(append([]byte(nil), payload...))
+		}
 		return nil
 	case closeMessage:
 		if len(payload) == 1 {
@@ -447,6 +454,15 @@ func validCloseCode(code uint16) bool {
 		code != closeReserved && code != CloseNoStatusReceived &&
 		code != closeAbnormalClosure && code != closeTLSHandshake &&
 		!(code >= closeReservedStart && code < closeRegisteredStart)
+}
+
+// WritePing sends a ping frame. The peer answers with a pong carrying the
+// same payload once it has read everything sent before the ping.
+func (c *Conn) WritePing(payload []byte) error {
+	if len(payload) > maxControlPayload {
+		return errors.New("websocket: ping payload too long")
+	}
+	return c.writeControl(pingMessage, payload)
 }
 
 // writeControl bounds both lock acquisition and the network write with a

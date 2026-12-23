@@ -15,12 +15,14 @@ type Muxer struct {
 	index  uint32
 	dts    []uint64
 	pts    []uint32
+	resync []bool
 	codecs []*core.Codec
 }
 
 func (m *Muxer) AddTrack(codec *core.Codec) {
 	m.dts = append(m.dts, 0)
 	m.pts = append(m.pts, 0)
+	m.resync = append(m.resync, false)
 	m.codecs = append(m.codecs, codec)
 }
 
@@ -127,6 +129,14 @@ func (m *Muxer) GetPayloadFast(trackID byte, packet *rtp.Packet) []byte {
 	return m.getPayload(trackID, packet, true)
 }
 
+// Resync gives the next sample of every track the minimal duration, so
+// samples dropped before it leave no hole or hold in the timeline.
+func (m *Muxer) Resync() {
+	for i := range m.resync {
+		m.resync[i] = true
+	}
+}
+
 // SyncTrack starts track dst at time srcDTS of track src, if dst has no
 // samples yet. Tracks start at zero, so without it dst would be ahead of src
 // by the time src was replayed from the GOP cache.
@@ -150,7 +160,8 @@ func (m *Muxer) getPayload(trackID byte, packet *rtp.Packet, fast bool) []byte {
 	m.pts[trackID] = packet.Timestamp
 
 	var duration uint32
-	if fast {
+	if fast || m.resync[trackID] {
+		m.resync[trackID] = false
 		duration = codec.ClockRate/1000 + 1 // same minimum as below
 	}
 	var flags uint32 // flags important for Apple Finder video preview

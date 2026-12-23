@@ -990,3 +990,32 @@ func FuzzReadMessage(f *testing.F) {
 		_ = conn.Close()
 	})
 }
+
+func TestPingPong(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	setTestDeadline(t, a, b)
+	server := newConn(a, nil, false)
+	client := newConn(b, nil, true)
+
+	got := make(chan []byte, 1)
+	server.PongHandler = func(p []byte) { got <- p }
+	go func() { _, _, _ = client.ReadMessage() }() // answers the ping
+	go func() { _, _, _ = server.ReadMessage() }() // reads the pong
+
+	if err := server.WritePing([]byte("ts")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-got:
+		if string(p) != "ts" {
+			t.Fatalf("pong %q", p)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no pong")
+	}
+	if err := server.WritePing(make([]byte, 126)); err == nil {
+		t.Fatal("oversized ping accepted")
+	}
+}

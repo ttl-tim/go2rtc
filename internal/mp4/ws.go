@@ -47,6 +47,12 @@ func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
 			Msg("[mp4] mse video start")
 	}
 
+	if liveSync {
+		// before AddConsumer: the meter's first ping must precede all media
+		tr.StartLagMeter(lagPingInterval)
+		cons.Behind = tr.Behind
+	}
+
 	if err := stream.AddConsumer(cons); err != nil {
 		log.Debug().Err(err).Msg("[mp4] add consumer")
 		return err
@@ -58,6 +64,13 @@ func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
 
 	tr.OnClose(func() {
 		stream.RemoveConsumer(cons)
+		if liveSync {
+			n, d := cons.Skips()
+			log.Info().Str("src", tr.Request.URL.Query().Get("src")).
+				Int("skips", n).Float64("skipped_ms", ms(d)).
+				Float64("viewed_s", time.Since(start).Seconds()).
+				Str("ua", cons.UserAgent).Msg("[mp4] mse viewer end")
+		}
 	})
 
 	return nil

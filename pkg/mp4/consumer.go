@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
@@ -19,7 +20,7 @@ type Consumer struct {
 	wr    *core.WriteBuffer
 	muxer *Muxer
 	mu    sync.Mutex
-	start bool
+	start atomic.Bool // set by the first keyframe, read by every track
 
 	video      *core.Sender // the first video track, nil without video
 	videoTrack byte
@@ -34,6 +35,18 @@ type Consumer struct {
 	// live video frame is muxed: first is when the first video frame (cached
 	// or live) was muxed, replayed is how many cached frames came before.
 	OnVideoStart func(first time.Time, replayed int) `json:"-"`
+
+	// Behind, if set, says how long the player needs to read what was sent to
+	// it (internal/api/ws measures it with pings). From SkipBehind on, the
+	// consumer drops what it would send and resumes at the first keyframe
+	// after the player has caught up, with a continuous timeline: the player
+	// is live again without having to seek. Set it before AddTrack.
+	Behind func() time.Duration `json:"-"`
+
+	skipping  bool
+	skipStart time.Time
+	skips     int
+	skipped   time.Duration
 
 	// FastStart makes the first video track start from the receiver's GOP
 	// cache (core.GOPCache), for live players (MSE). Set it before AddTrack.
@@ -102,19 +115,21 @@ func (c *Consumer) AddTrack(media *core.Media, dst *core.Codec, track *core.Rece
 	switch track.Codec.Name {
 	case core.CodecH264:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			if !c.start.Load() {
 				if !h264.IsKeyframe(packet.Payload) {
 					return
 				}
-				c.start = true
+				c.start.Store(true)
 			}
 
 			// important to use Mutex because right fragment order
 			c.mu.Lock()
-			b := c.videoPayload(handler, trackID, packet)
-			if n, err := c.wr.Write(b); err == nil {
-				c.Send += n
+			if c.skip(handler, h264.IsKeyframe(packet.Payload)) {
+				c.mu.Unlock()
+				return
 			}
+			b := c.videoPayload(handler, trackID, packet)
+			c.write(b)
 			c.mu.Unlock()
 		}
 		c.addVideo(handler, trackID)
@@ -127,19 +142,21 @@ func (c *Consumer) AddTrack(media *core.Media, dst *core.Codec, track *core.Rece
 
 	case core.CodecH265:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			if !c.start.Load() {
 				if !h265.IsKeyframe(packet.Payload) {
 					return
 				}
-				c.start = true
+				c.start.Store(true)
 			}
 
 			// important to use Mutex because right fragment order
 			c.mu.Lock()
-			b := c.videoPayload(handler, trackID, packet)
-			if n, err := c.wr.Write(b); err == nil {
-				c.Send += n
+			if c.skip(handler, h265.IsKeyframe(packet.Payload)) {
+				c.mu.Unlock()
+				return
 			}
+			b := c.videoPayload(handler, trackID, packet)
+			c.write(b)
 			c.mu.Unlock()
 		}
 		c.addVideo(handler, trackID)
@@ -152,14 +169,14 @@ func (c *Consumer) AddTrack(media *core.Media, dst *core.Codec, track *core.Rece
 
 	default:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			if !c.start.Load() {
 				return
 			}
 
 			// important to use Mutex because right fragment order
 			c.mu.Lock()
 			// Wait for the video, including its cached GOP: audio is live.
-			if c.video != nil && c.video.Replaying() {
+			if c.video != nil && c.video.Replaying() || c.skipping {
 				c.mu.Unlock()
 				return
 			}
@@ -278,6 +295,72 @@ func (c *Consumer) videoPayload(handler *core.Sender, trackID byte, packet *rtp.
 	return c.muxer.GetPayload(trackID, packet)
 }
 
+// Live sync thresholds for Behind: start dropping past SkipBehind, resume at
+// a keyframe once below ResumeBehind.
+var (
+	SkipBehind   = time.Second
+	ResumeBehind = 300 * time.Millisecond
+)
+
+// skip reports whether to drop this video frame to let the player catch up.
+// Call it with c.mu locked.
+func (c *Consumer) skip(handler *core.Sender, keyframe bool) bool {
+	if c.Behind == nil || handler != c.video || handler.Replaying() {
+		return false
+	}
+	behind := c.Behind()
+	if !c.skipping {
+		if behind < SkipBehind {
+			return false
+		}
+		c.skipping = true
+		c.skipStart = time.Now()
+		c.skips++
+		return true
+	}
+	if !keyframe || behind >= ResumeBehind {
+		return true
+	}
+	c.skipping = false
+	c.skipped += time.Since(c.skipStart)
+	c.muxer.Resync()
+	return false
+}
+
+// ChunkSize splits what a live player (FastStart) is sent into WebSocket
+// messages of at most this size. Players append each message as it arrives,
+// and appending is how they tell a slow stream from a stalled one: unsplit,
+// a 1 MB 4K keyframe on a 3 Mbps link is 3 s without a sign of life.
+var ChunkSize = 32 << 10
+
+// write sends b, split by ChunkSize for a live player. Call with c.mu locked.
+func (c *Consumer) write(b []byte) {
+	for len(b) > 0 {
+		n := len(b)
+		if c.FastStart && n > ChunkSize {
+			n = ChunkSize
+		}
+		m, err := c.wr.Write(b[:n])
+		c.Send += m
+		if err != nil {
+			return
+		}
+		b = b[n:]
+	}
+}
+
+// Skips returns how many times the consumer dropped media to let the player
+// catch up, and for how long in all.
+func (c *Consumer) Skips() (int, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := c.skipped
+	if c.skipping {
+		d += time.Since(c.skipStart)
+	}
+	return c.skips, d
+}
+
 // markReplayEnd records the video DTS once, when the first live video frame
 // or the first audio frame after the replay is muxed. Call with c.mu locked.
 func (c *Consumer) markReplayEnd() {
@@ -289,7 +372,7 @@ func (c *Consumer) markReplayEnd() {
 
 func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 	if len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
-		c.start = true
+		c.start.Store(true)
 	}
 
 	init, err := c.muxer.GetInit()

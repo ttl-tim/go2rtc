@@ -107,7 +107,8 @@ func apiWS(w http.ResponseWriter, r *http.Request) {
 
 	ws.MaxMessageBytes = 1 << 20
 
-	tr := &Transport{Request: r}
+	tr := &Transport{Request: r, ping: ws.WritePing}
+	ws.PongHandler = tr.pong
 	tr.OnWrite(func(msg any) error {
 		_ = ws.SetWriteDeadline(time.Now().Add(time.Second * 5))
 
@@ -158,6 +159,67 @@ type Transport struct {
 	onChange func()
 	onWrite  func(msg any) error
 	onClose  []func()
+
+	ping func(payload []byte) error
+	lag  *lagMeter
+}
+
+// StartLagMeter pings the client every interval until the transport closes,
+// so Behind can say how far behind the client is. Call it once.
+func (t *Transport) StartLagMeter(interval time.Duration) {
+	if t.ping == nil {
+		return
+	}
+	m := &lagMeter{}
+	done := make(chan struct{})
+	t.mx.Lock()
+	t.lag = m
+	t.mx.Unlock()
+	t.OnClose(func() { close(done) })
+
+	// The first ping goes out now, ahead of any media, so its round trip is
+	// the network's alone. One sent later can queue behind a GOP replay that
+	// a slow link needs seconds to carry, and as the shortest round trip
+	// seen, it would hide a backlog of that size.
+	if payload := m.next(time.Now().UnixNano()); payload != nil {
+		m.written(t.ping(payload) == nil)
+	}
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+			if payload := m.next(time.Now().UnixNano()); payload != nil {
+				m.written(t.ping(payload) == nil)
+			}
+		}
+	}()
+}
+
+// Behind is how long the client needs to read what was sent to it, measured
+// by StartLagMeter; zero without it.
+func (t *Transport) Behind() time.Duration {
+	t.mx.Lock()
+	m := t.lag
+	t.mx.Unlock()
+	if m == nil {
+		return 0
+	}
+	return m.behind(time.Now().UnixNano())
+}
+
+func (t *Transport) pong(payload []byte) {
+	t.mx.Lock()
+	m := t.lag
+	t.mx.Unlock()
+	if m != nil {
+		m.pong(payload, time.Now().UnixNano())
+	}
 }
 
 func (t *Transport) OnWrite(f func(msg any) error) {

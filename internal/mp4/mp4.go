@@ -19,6 +19,15 @@ import (
 )
 
 func Init() {
+	var cfg struct {
+		// LiveSync keeps MSE players near live on slow links: a player that
+		// falls more than a second behind gets nothing until it has caught
+		// up, then continues from the next keyframe.
+		LiveSync bool `yaml:"live_sync"`
+	}
+	app.LoadConfig(&cfg)
+	liveSync = cfg.LiveSync
+
 	log = app.GetLogger("mp4")
 
 	ws.HandleFunc("mse", handlerWSMSE)
@@ -31,6 +40,11 @@ func Init() {
 }
 
 var log zerolog.Logger
+
+var liveSync bool
+
+// lagPingInterval is how often a live-synced MSE player is pinged.
+const lagPingInterval = 250 * time.Millisecond
 
 const keyframeTimeout = 15 * time.Second
 
